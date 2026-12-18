@@ -1,0 +1,6 @@
+/_build/
+/cover/
+/deps/
+/doc/
+/hex_metadata.config
+/.elixir_ls/
