@@ -7,6 +7,7 @@ defmodule ApplePayWeb.Credential do
   production key material.
   """
 
+  @derive {Inspect, only: [:merchant_identifier]}
   @enforce_keys [:merchant_identifier, :certificate, :private_key]
   defstruct [:merchant_identifier, :certificate, :private_key]
 

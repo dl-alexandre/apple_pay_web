@@ -23,14 +23,12 @@ defmodule ApplePayWeb.HTTP.Httpc do
       ssl: ssl_options
     ]
 
-    request = {
-      :post,
-      {String.to_charlist(url), headers, ~c"application/json", Jason.encode!(payload)},
-      options,
-      [body_format: :binary]
-    }
+    request = {String.to_charlist(url), headers, ~c"application/json", Jason.encode!(payload)}
+    # Per-request socket options disable httpc connection pooling. A connection
+    # authenticated with one merchant certificate must never serve a different one.
+    request_options = [body_format: :binary, socket_opts: [nodelay: true]]
 
-    case :httpc.request(elem(request, 0), elem(request, 1), elem(request, 2), elem(request, 3)) do
+    case :httpc.request(:post, request, options, request_options) do
       {:ok, {{_http_version, status, _reason}, _headers, body}} when is_integer(status) ->
         {:ok, %{status: status, body: body}}
 

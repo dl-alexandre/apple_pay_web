@@ -120,6 +120,71 @@ defmodule ApplePayWeb.PaymentTokenTest do
              PaymentToken.authenticate_with_trust(token, [credentials: [wrong_merchant]], trust)
   end
 
+  test "unknown, unset or mismatched order fields cannot silently skip validation", %{
+    fixtures: fixtures
+  } do
+    token = ApplePayWeb.TestFixtures.token(fixtures, :ec)
+    trust = ApplePayWeb.TestFixtures.trust_options(fixtures)
+    credential = ApplePayWeb.TestFixtures.credential(fixtures, :ec)
+
+    for expected <- [
+          %{currency_code: "978"},
+          %{amount: 1299},
+          %{transaction_amount: nil},
+          %{"currencyCode" => "840"},
+          %{merchant_identifier: "merchant.other"}
+        ] do
+      assert {:error, %Error{code: :data_binding_mismatch}} =
+               PaymentToken.authenticate_with_trust(
+                 token,
+                 [credentials: [credential], expected: expected],
+                 trust
+               )
+    end
+
+    assert {:error, %Error{code: :invalid_input}} =
+             ApplePayWeb.authenticate_payment_token(token,
+               credentials: [credential],
+               root_pem: fixtures.root_pem
+             )
+  end
+
+  test "multiple merchants require the order's expected merchant", %{fixtures: fixtures} do
+    token = ApplePayWeb.TestFixtures.token(fixtures, :ec)
+    trust = ApplePayWeb.TestFixtures.trust_options(fixtures)
+    first = ApplePayWeb.TestFixtures.credential(fixtures, :ec)
+    second = ApplePayWeb.TestFixtures.credential(fixtures, :rsa)
+    opts = [credentials: [first, %{second | merchant_identifier: "merchant.two"}]]
+
+    assert {:error, %Error{code: :data_binding_mismatch}} =
+             PaymentToken.authenticate_with_trust(token, opts, trust)
+
+    bound = Keyword.put(opts, :expected, %{merchant_identifier: first.merchant_identifier})
+    assert {:ok, _payment} = PaymentToken.authenticate_with_trust(token, bound, trust)
+  end
+
+  test "payment and credential inspection omits private keys and decrypted data", %{
+    fixtures: fixtures
+  } do
+    token =
+      ApplePayWeb.TestFixtures.token(fixtures, :ec, payment_data: %{"secret" => "private-value"})
+
+    credential = ApplePayWeb.TestFixtures.credential(fixtures, :ec)
+    credential = %{credential | private_key: {:pem, File.read!(fixtures.ec.key_path)}}
+    refute inspect(credential) =~ "PRIVATE KEY"
+
+    assert {:ok, payment} =
+             PaymentToken.authenticate_with_trust(
+               token,
+               [credentials: [credential], expected: %{merchant_identifier: fixtures.merchant_id}],
+               ApplePayWeb.TestFixtures.trust_options(fixtures)
+             )
+
+    assert payment.merchant_identifier == fixtures.merchant_id
+    assert payment.data["secret"] == "private-value"
+    refute inspect(payment) =~ "private-value"
+  end
+
   test "rejects a bad GCM tag after the synthetic CMS signature verifies", %{fixtures: fixtures} do
     token = ApplePayWeb.TestFixtures.token(fixtures, :ec, tamper: :gcm_tag)
     credential = ApplePayWeb.TestFixtures.credential(fixtures, :ec)

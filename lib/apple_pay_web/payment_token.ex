@@ -6,23 +6,31 @@ defmodule ApplePayWeb.PaymentToken do
   @max_token_bytes 262_144
   @max_data_bytes 131_072
   @max_credentials 16
-  @ec_p256_oid {1, 2, 840, 10045, 3, 1, 7}
-  @ec_public_key_oid {1, 2, 840, 10045, 2, 1}
+  @ec_p256_oid {1, 2, 840, 10_045, 3, 1, 7}
+  @ec_public_key_oid {1, 2, 840, 10_045, 2, 1}
   @rsa_encryption_oid {1, 2, 840, 113_549, 1, 1, 1}
   @p256_oid_der <<6, 8, 42, 134, 72, 206, 61, 3, 1, 7>>
 
+  @p256_parameters [@p256_oid_der, {:namedCurve, @ec_p256_oid}]
+
   @spec authenticate(map() | binary(), keyword()) ::
           {:ok, Payment.t()} | {:error, Error.t()}
-  def authenticate(token, opts) when is_list(opts), do: authenticate_with_trust(token, opts, [])
+  def authenticate(token, opts) when is_list(opts), do: do_authenticate(token, opts, &CMS.verify/3)
   def authenticate(_, _), do: {:error, Error.new(:invalid_input)}
 
-  @doc false
-  def authenticate_with_trust(token, opts, trust_opts) when is_list(opts) and is_list(trust_opts) do
-    with {:ok, parsed} <- parse(token),
-         {:ok, signature_info} <-
-           CMS.verify(parsed.signature, parsed.signed_content, parsed.version, trust_opts),
-         {:ok, _credential, cert, private_key, merchant_hash} <-
+  if Mix.env() == :test do
+    def authenticate_with_trust(token, opts, trust_opts) do
+      do_authenticate(token, opts, &CMS.verify(&1, &2, &3, trust_opts))
+    end
+  end
+
+  defp do_authenticate(token, opts, verify) do
+    with :ok <- validate_options(opts),
+         {:ok, parsed} <- parse(token),
+         {:ok, signature_info} <- verify.(parsed.signature, parsed.signed_content, parsed.version),
+         {:ok, credential, cert, private_key, merchant_hash} <-
            find_credential(parsed, Keyword.get(opts, :credentials, [])),
+         :ok <- verify_expected_merchant(credential, opts),
          :ok <- verify_expected_application_data(parsed, opts),
          {:ok, symmetric_key} <- restore_key(parsed, cert, private_key, merchant_hash),
          {:ok, plaintext} <- decrypt_data(parsed, symmetric_key),
@@ -31,6 +39,7 @@ defmodule ApplePayWeb.PaymentToken do
       {:ok,
        %Payment{
          version: parsed.version,
+         merchant_identifier: credential.merchant_identifier,
          transaction_id: parsed.transaction_id,
          public_key_hash: parsed.public_key_hash,
          application_data: parsed.application_data,
@@ -44,6 +53,39 @@ defmodule ApplePayWeb.PaymentToken do
     end
   rescue
     _ -> {:error, Error.new(:invalid_payment_token)}
+  end
+
+  defp validate_options(opts) do
+    allowed = [:credentials, :expected_application_data, :expected]
+
+    if Keyword.keyword?(opts) and Keyword.keys(opts) -- allowed == [] do
+      :ok
+    else
+      {:error, :invalid_input}
+    end
+  end
+
+  defp verify_expected_merchant(credential, opts) do
+    expected = Keyword.get(opts, :expected, %{})
+
+    case expected do
+      %{merchant_identifier: id} when id == credential.merchant_identifier ->
+        :ok
+
+      %{merchant_identifier: _} ->
+        {:error, :data_binding_mismatch}
+
+      %{} ->
+        if Enum.all?(
+             opts[:credentials],
+             &(&1.merchant_identifier == credential.merchant_identifier)
+           ),
+           do: :ok,
+           else: {:error, :data_binding_mismatch}
+
+      _ ->
+        {:error, :data_binding_mismatch}
+    end
   end
 
   defp parse(token) when is_binary(token) and byte_size(token) <= @max_token_bytes do
@@ -145,8 +187,9 @@ defmodule ApplePayWeb.PaymentToken do
 
   defp valid_ephemeral_key?(der) do
     case :public_key.der_decode(:SubjectPublicKeyInfo, der) do
-      {:SubjectPublicKeyInfo, {:AlgorithmIdentifier, @ec_public_key_oid, @p256_oid_der},
-       <<4, _::binary-size(64)>>} ->
+      {:SubjectPublicKeyInfo, {:AlgorithmIdentifier, @ec_public_key_oid, params},
+       <<4, _::binary-size(64)>>}
+      when params in @p256_parameters ->
         true
 
       _ ->
@@ -309,10 +352,11 @@ defmodule ApplePayWeb.PaymentToken do
   end
 
   defp verify_key_matches_certificate(%{public_key: public_key, private_key: private_key}, "EC_v1") do
-    with {:SubjectPublicKeyInfo, {:AlgorithmIdentifier, @ec_public_key_oid, @p256_oid_der},
-          cert_point} <- public_key,
-         {:ECPrivateKey, 1, private_scalar, {:namedCurve, @ec_p256_oid}, private_point, _attrs} <-
-           private_key,
+    with {:SubjectPublicKeyInfo, {:AlgorithmIdentifier, @ec_public_key_oid, params}, cert_point}
+         when params in @p256_parameters <- public_key,
+         {:ECPrivateKey, version, private_scalar, {:namedCurve, @ec_p256_oid}, private_point,
+          _attrs}
+         when version in [1, :ecPrivkeyVer1] <- private_key,
          {:ok, derived_point} <- private_ec_public_key(private_scalar, private_point),
          true <- secure_equal(cert_point, derived_point) do
       :ok
@@ -373,8 +417,9 @@ defmodule ApplePayWeb.PaymentToken do
          private_key,
          merchant_hash
        ) do
-    with {:SubjectPublicKeyInfo, {:AlgorithmIdentifier, @ec_public_key_oid, @p256_oid_der},
-          <<4, _::binary-size(64)>> = point} <-
+    with {:SubjectPublicKeyInfo, {:AlgorithmIdentifier, @ec_public_key_oid, params},
+          <<4, _::binary-size(64)>> = point}
+         when params in @p256_parameters <-
            :public_key.der_decode(:SubjectPublicKeyInfo, ephemeral_der),
          shared_secret when is_binary(shared_secret) <-
            :public_key.compute_key({:ECPoint, point}, private_key) do
@@ -439,7 +484,9 @@ defmodule ApplePayWeb.PaymentToken do
     with true <- byte_size(key) == expected_key_size,
          true <- byte_size(ciphertext_and_tag) > tag_size do
       ciphertext_size = byte_size(ciphertext_and_tag) - tag_size
-      <<ciphertext::binary-size(ciphertext_size), tag::binary-size(tag_size)>> = ciphertext_and_tag
+
+      <<ciphertext::binary-size(^ciphertext_size), tag::binary-size(^tag_size)>> =
+        ciphertext_and_tag
 
       case :crypto.crypto_one_time_aead(cipher, key, <<0::128>>, ciphertext, <<>>, tag, false) do
         plaintext when is_binary(plaintext) -> {:ok, plaintext}
@@ -462,48 +509,37 @@ defmodule ApplePayWeb.PaymentToken do
   defp decode_payment_data(_), do: {:error, :decryption_failed}
 
   defp verify_expected_transaction(payment_data, opts) do
-    expected = Keyword.get(opts, :expected, %{})
-
-    if is_map(expected) do
-      currency_matches? =
-        optional_exact_match?(
-          Map.get(expected, :currency_code),
-          Map.get(payment_data, "currencyCode")
-        )
-
-      amount_matches? =
-        optional_amount_match?(
-          Map.get(expected, :transaction_amount),
-          Map.get(payment_data, "transactionAmount")
-        )
-
-      if currency_matches? and amount_matches? do
+    case Keyword.fetch(opts, :expected) do
+      :error ->
         :ok
-      else
+
+      {:ok, expected} when is_map(expected) and map_size(expected) > 0 ->
+        if Enum.all?(expected, &matches_field?(&1, payment_data)),
+          do: :ok,
+          else: {:error, :data_binding_mismatch}
+
+      _ ->
         {:error, :data_binding_mismatch}
-      end
-    else
-      {:error, :data_binding_mismatch}
     end
   end
+
+  # Merchant identity is checked against the selected credential before decryption.
+  defp matches_field?({:merchant_identifier, _}, _), do: true
+
+  defp matches_field?({:currency_code, code}, %{"currencyCode" => code})
+       when is_binary(code), do: Regex.match?(~r/\A[0-9]{3}\z/, code)
+
+  defp matches_field?({:transaction_amount, expected}, %{"transactionAmount" => actual})
+       when is_number(expected) and is_number(actual), do: expected == actual
+
+  defp matches_field?({:transaction_amount, expected}, %{"transactionAmount" => expected})
+       when is_binary(expected), do: expected != ""
+
+  defp matches_field?(_, _), do: false
 
   defp valid_merchant_identifier?(value) do
     byte_size(value) <= 255 and Regex.match?(~r/\Amerchant\.[A-Za-z0-9][A-Za-z0-9._-]*\z/, value)
   end
-
-  defp optional_exact_match?(nil, _actual), do: true
-  defp optional_exact_match?(expected, actual) when is_binary(expected), do: expected == actual
-  defp optional_exact_match?(_, _), do: false
-
-  defp optional_amount_match?(nil, _actual), do: true
-
-  defp optional_amount_match?(expected, actual) when is_number(expected) and is_number(actual),
-    do: expected == actual
-
-  defp optional_amount_match?(expected, actual) when is_binary(expected) and is_binary(actual),
-    do: expected == actual
-
-  defp optional_amount_match?(_, _), do: false
 
   defp secure_equal(left, right)
        when is_binary(left) and is_binary(right) and byte_size(left) == byte_size(right),

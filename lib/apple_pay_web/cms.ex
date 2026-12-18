@@ -4,29 +4,39 @@ defmodule ApplePayWeb.CMS do
   @signed_data_oid {1, 2, 840, 113_549, 1, 7, 2}
   @data_oid {1, 2, 840, 113_549, 1, 7, 1}
   @sha256_oid {2, 16, 840, 1, 101, 3, 4, 2, 1}
-  @ecdsa_sha256_oid {1, 2, 840, 10045, 4, 3, 2}
+  @ecdsa_sha256_oid {1, 2, 840, 10_045, 4, 3, 2}
   @rsa_sha256_oid {1, 2, 840, 113_549, 1, 1, 11}
   @rsa_encryption_oid {1, 2, 840, 113_549, 1, 1, 1}
-  @ec_public_key_oid {1, 2, 840, 10045, 2, 1}
+  @ec_public_key_oid {1, 2, 840, 10_045, 2, 1}
   @leaf_marker_oid {1, 2, 840, 113_635, 100, 6, 29}
   @intermediate_marker_oid {1, 2, 840, 113_635, 100, 6, 2, 14}
   @merchant_identifier_oid {1, 2, 840, 113_635, 100, 6, 32}
   @p256_oid_der <<6, 8, 42, 134, 72, 206, 61, 3, 1, 7>>
+  @p256_parameters [@p256_oid_der, {:namedCurve, {1, 2, 840, 10_045, 3, 1, 7}}]
   @root_fingerprint "63343ABFB89A6A03EBB57E9B3F5FA7BE7C4F5C756F3017B3A8C488C3653E9179"
   @max_skew_seconds 300
 
-  @spec verify(binary(), binary(), String.t(), keyword()) ::
+  @spec verify(binary(), binary(), String.t()) ::
           {:ok, %{signing_time: DateTime.t(), leaf_certificate: tuple()}} | {:error, atom()}
-  def verify(cms_der, signed_content, version, opts \\ [])
+  def verify(cms_der, signed_content, version) do
+    do_verify(cms_der, signed_content, version, apple_root(), DateTime.utc_now())
+  end
 
-  def verify(cms_der, signed_content, version, opts)
-      when is_binary(cms_der) and is_binary(signed_content) and is_list(opts) do
-    with {:ok, root_der, root_pem} <- trusted_root(opts),
+  if Mix.env() == :test do
+    def verify(cms_der, signed_content, version, opts) do
+      root = {:ok, Keyword.fetch!(opts, :root_der), Keyword.fetch!(opts, :root_pem)}
+      do_verify(cms_der, signed_content, version, root, Keyword.get(opts, :now, DateTime.utc_now()))
+    end
+  end
+
+  defp do_verify(cms_der, signed_content, version, root, now)
+       when is_binary(cms_der) and is_binary(signed_content) do
+    with {:ok, root_der, root_pem} <- root,
          {:ok, {@signed_data_oid, signed}} <- decode_content_info(cms_der),
          {:ok, signer} <- one_signer(signed),
          :ok <- validate_signed_data(signed, signer, signed_content, version),
          {:ok, signing_time} <- signing_time(signer),
-         :ok <- fresh?(signing_time, Keyword.get(opts, :now, DateTime.utc_now())),
+         :ok <- fresh?(signing_time, now),
          {:ok, leaf, intermediate} <- signing_chain(signed, signer, version),
          :ok <- valid_chain?(root_der, leaf, intermediate),
          :ok <- openssl_verify(cms_der, signed_content, root_pem) do
@@ -39,7 +49,7 @@ defmodule ApplePayWeb.CMS do
     _ -> {:error, :signature_invalid}
   end
 
-  def verify(_, _, _, _), do: {:error, :signature_invalid}
+  defp do_verify(_, _, _, _, _), do: {:error, :signature_invalid}
 
   @doc false
   @spec merchant_identifier_hash(tuple()) :: {:ok, binary()} | :error
@@ -76,12 +86,39 @@ defmodule ApplePayWeb.CMS do
 
   defp decode_content_info(der) do
     case :public_key.der_decode(:ContentInfo, der) do
-      {:ContentInfo, oid, {:SignedData, _, _, _, _, _, _} = signed} -> {:ok, {oid, signed}}
-      _ -> {:error, :bad_cms}
+      {:ContentInfo, oid, {:SignedData, _, _, _, _, _, _} = signed} ->
+        {:ok, {oid, normalize_signed_data(signed)}}
+
+      _ ->
+        {:error, :bad_cms}
     end
   rescue
     _ -> {:error, :bad_cms}
   end
+
+  # OTP 28 switched from PKCS #7 records to the CMS 2009 ASN.1 schema.
+  # Normalize only the supported detached v1 form. OpenSSL always verifies
+  # the original bytes, and certificate records stay in the native OTP format.
+  defp normalize_signed_data(
+         {:SignedData, :v1, digests, {:EncapsulatedContentInfo, oid, content}, certs, crls,
+          [
+            {:SignerInfo, :v1, {:issuerAndSerialNumber, id}, digest, attrs,
+             {:SignatureAlgorithmIdentifier, algorithm, params}, signature, unsigned}
+          ]}
+       )
+       when is_list(attrs) do
+    attributes =
+      Enum.map(attrs, fn {:Attribute, type, values} -> {:"AttributePKCS-7", type, values} end)
+
+    signer =
+      {:SignerInfo, :siVer1, id, digest, {:aaSet, attributes},
+       {:DigestEncryptionAlgorithmIdentifier, algorithm, params}, signature, unsigned}
+
+    {:SignedData, :sdVer1, {:daSet, digests}, {:ContentInfo, oid, content}, {:certSet, certs}, crls,
+     {:siSet, [signer]}}
+  end
+
+  defp normalize_signed_data(signed), do: signed
 
   defp one_signer({:SignedData, :sdVer1, _, _, _, _, {:siSet, [signer]}}), do: {:ok, signer}
   defp one_signer(_), do: {:error, :bad_cms}
@@ -89,9 +126,8 @@ defmodule ApplePayWeb.CMS do
   defp validate_signed_data(signed, signer, content, version) do
     with :ok <- detached_content?(signed),
          :ok <- valid_digest_algorithm?(signed, signer),
-         :ok <- valid_signature_algorithm?(signer, version),
-         :ok <- valid_authenticated_attributes?(signer, content) do
-      :ok
+         :ok <- valid_signature_algorithm?(signer, version) do
+      valid_authenticated_attributes?(signer, content)
     end
   end
 
@@ -207,7 +243,7 @@ defmodule ApplePayWeb.CMS do
   end
 
   defp fresh?(signing_time, now) do
-    if abs(DateTime.diff(now, signing_time, :second)) <= @max_skew_seconds,
+    if abs(DateTime.diff(now, signing_time, :microsecond)) <= @max_skew_seconds * 1_000_000,
       do: :ok,
       else: {:error, :stale_token}
   end
@@ -265,10 +301,11 @@ defmodule ApplePayWeb.CMS do
   defp leaf_algorithm_matches?(
          {:Certificate,
           {:TBSCertificate, _, _, _, _, _, _,
-           {:SubjectPublicKeyInfo, {:AlgorithmIdentifier, @ec_public_key_oid, @p256_oid_der},
+           {:SubjectPublicKeyInfo, {:AlgorithmIdentifier, @ec_public_key_oid, params},
             <<4, _::binary-size(64)>>}, _, _, _}, _, _},
          "EC_v1"
-       ),
+       )
+       when params in @p256_parameters,
        do: true
 
   defp leaf_algorithm_matches?(
@@ -375,17 +412,8 @@ defmodule ApplePayWeb.CMS do
   end
 
   defp private_write(path, contents) do
-    with :ok <- File.write(path, contents, [:binary]),
-         :ok <- File.chmod(path, 0o600) do
-      :ok
-    end
-  end
-
-  defp trusted_root(opts) do
-    case {Keyword.get(opts, :root_der), Keyword.get(opts, :root_pem)} do
-      {der, pem} when is_binary(der) and is_binary(pem) -> {:ok, der, pem}
-      {nil, nil} -> apple_root()
-      _ -> {:error, :bad_root}
+    with :ok <- File.write(path, contents, [:binary, :exclusive]) do
+      File.chmod(path, 0o600)
     end
   end
 

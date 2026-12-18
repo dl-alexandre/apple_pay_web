@@ -5,6 +5,11 @@ payment-token authentication.
 
 ## Installation
 
+Token verification requires an OpenSSL 3 or later executable with CMS support on
+the service's `PATH`. Merchant sessions use the Erlang TLS client. This package
+is tested on Erlang/OTP 27, 28, and 29.
+
+
 ```elixir
 def deps do
   [
@@ -50,7 +55,8 @@ The default global production host is `apple-pay-gateway.apple.com`; the China
 production host is `cn-apple-pay-gateway.apple.com`. Sandbox uses the
 development hosts listed on Apple's [Setting Up Your Server](https://developer.apple.com/documentation/applepayontheweb/setting-up-your-server)
 page. The request uses peer certificate and hostname verification, SNI, TLS 1.2
-or later, bounded timeouts, and disabled redirects. Errors never include
+or later, bounded timeouts, and disabled redirects. Each request uses a new TLS
+connection so merchant identities remain separate. Errors never include
 Apple's response body.
 
 The Merchant Identity private key must be an unencrypted PEM file readable by
@@ -78,23 +84,29 @@ credentials = [
     credentials: credentials,
     expected_application_data: order_reference,
     expected: %{
+      merchant_identifier: "merchant.com.example.store",
       currency_code: "840",
       transaction_amount: 12.99
     }
   )
 ```
 
-`expected_application_data` is the original raw application-data value supplied
-to Apple Pay; the package compares its SHA-256 digest with the token header.
-The `expected` map can bind the decrypted `currencyCode` and
-`transactionAmount` to the values held by your order service. Amounts can be
-matched as JSON numbers or exact strings. Omit fields only
-when the caller has another explicit validation step.
+Use the order reference from your server for `expected_application_data`. Pass the
+original bytes here and their Base64 representation to the browser's
+[`applicationData` field](https://developer.apple.com/documentation/applepayontheweb/applepaypaymentrequest/applicationdata).
+The package compares the SHA-256 digest of those bytes with the signed header.
 
-On success, `%ApplePayWeb.Payment{}` contains the version, transaction ID,
+Supply `expected` as a nonempty map with the atom keys shown above. A configuration
+with multiple merchant IDs requires an explicit `:merchant_identifier` in this
+map. Amounts can be matched as JSON numbers or exact strings. Omit a field only
+when your application verifies it separately before processing the payment.
+Unknown or duplicate top-level options and unrecognized expectations fail validation.
+
+On success, `%ApplePayWeb.Payment{}` identifies the merchant matched by the
+processing certificate. It includes a normalized transaction ID, token version,
 public-key hash, optional application-data hash, CMS signing time, and decrypted
-payment-data map. The payment-data map may contain sensitive account data. Do
-not log or persist it unless your payment flow requires that handling.
+data. Inspect output omits the payment data and private key material. Accessing
+`payment.data` directly exposes sensitive account data. Keep it out of logs.
 
 ## Verification performed
 
@@ -116,9 +128,8 @@ Before decryption the package:
 - authenticates AES-GCM data using Apple's version-specific AES key size and a
   16-byte all-zero IV, then requires a non-empty JSON object.
 
-CMS signature and chain verification also requires OpenSSL 3 or later with CMS
-support. The Apple root bundle is the official Apple Root CA - G3 certificate,
-whose SHA-256 fingerprint is pinned in the code.
+The package pins the SHA-256 fingerprint of its bundled Apple Root CA - G3
+certificate. Test root and clock overrides are excluded from production builds.
 
 ## Caller responsibilities and limits
 
@@ -133,7 +144,7 @@ not replay protection.
 The package verifies the Apple CMS chain and token signature and authenticates
 the GCM payload. It does not query certificate revocation services, use an HSM
 or KMS, or claim PCI compliance. Test fixtures use local synthetic certificates
-and mocked HTTP; no live merchant keys or Apple sessions are used.
+and a loopback mTLS server. No live merchant keys or Apple sessions are used.
 
 ## Tests and package checks
 
@@ -142,6 +153,7 @@ mix deps.get
 mix format --check-formatted
 mix compile --warnings-as-errors
 mix test
+mix credo --strict
 mix docs
 mix hex.build
 ```

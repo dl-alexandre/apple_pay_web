@@ -18,9 +18,8 @@ defmodule ApplePayWeb.MerchantSession do
          {:ok, host} <- endpoint(opts),
          {:ok, identity} <- identity(opts),
          :ok <- validate_identity_files(identity),
-         {:ok, response} <- request(host, payload, identity, opts),
-         {:ok, session} <- decode_session(response) do
-      {:ok, session}
+         {:ok, response} <- request(host, payload, identity, opts) do
+      decode_session(response)
     end
   rescue
     _ -> {:error, Error.new(:merchant_session_failed)}
@@ -106,6 +105,8 @@ defmodule ApplePayWeb.MerchantSession do
 
     ssl_options = [
       verify: :verify_peer,
+      reuse_sessions: false,
+      session_tickets: :disabled,
       cacerts: :public_key.cacerts_get(),
       server_name_indication: String.to_charlist(host),
       customize_hostname_check: [

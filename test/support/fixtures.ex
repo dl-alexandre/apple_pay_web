@@ -4,8 +4,7 @@ defmodule ApplePayWeb.TestFixtures do
   alias ApplePayWeb.CMS
 
   @merchant_id "merchant.com.example.test"
-  @p256_oid_der <<6, 8, 42, 134, 72, 206, 61, 3, 1, 7>>
-  @ec_public_key_oid {1, 2, 840, 10045, 2, 1}
+  @p256 {:namedCurve, {1, 2, 840, 10_045, 3, 1, 7}}
   @rsa_options [rsa_padding: :rsa_pkcs1_oaep_padding, rsa_oaep_md: :sha256, rsa_mgf1_md: :sha256]
 
   def build do
@@ -146,6 +145,28 @@ defmodule ApplePayWeb.TestFixtures do
     }
   end
 
+  def loopback_identity(fixtures) do
+    dir = fixtures.dir
+
+    write!(dir, "localhost.cnf", """
+    [localhost]
+    basicConstraints = critical,CA:FALSE
+    subjectAltName = DNS:localhost
+    extendedKeyUsage = serverAuth
+    keyUsage = critical,digitalSignature,keyEncipherment
+    """)
+
+    key = create_keypair(dir, "localhost", :ec)
+    server = create_signed_cert(dir, "localhost", key.key_path, "localhost.cnf", "localhost")
+    {chain_file(fixtures, server.cert_path), String.to_charlist(server.key_path)}
+  end
+
+  def chain_file(fixtures, leaf_path) do
+    chain = leaf_path <> ".chain"
+    File.write!(chain, File.read!(leaf_path) <> File.read!(fixtures.intermediate_cert))
+    String.to_charlist(chain)
+  end
+
   def cleanup(%{dir: dir}), do: File.rm_rf(dir)
 
   def credential(fixtures, version) do
@@ -186,11 +207,9 @@ defmodule ApplePayWeb.TestFixtures do
         merchant_hash = :crypto.hash(:sha256, fixtures.merchant_id)
         key = derive_ec_key(shared, merchant_hash)
 
-        spki =
-          {:SubjectPublicKeyInfo, {:AlgorithmIdentifier, @ec_public_key_oid, @p256_oid_der},
-           ephemeral_public}
+        {:SubjectPublicKeyInfo, der, :not_encrypted} =
+          :public_key.pem_entry_encode(:SubjectPublicKeyInfo, {{:ECPoint, ephemeral_public}, @p256})
 
-        der = :public_key.der_encode(:SubjectPublicKeyInfo, spki)
         {Base.encode64(der), {der, key}}
       else
         private = private_key(processing.key_path)
@@ -209,7 +228,7 @@ defmodule ApplePayWeb.TestFixtures do
     encrypted_data =
       if Keyword.get(opts, :tamper) == :gcm_tag do
         size = byte_size(encrypted_data)
-        <<prefix::binary-size(size - 1), last>> = encrypted_data
+        <<prefix::binary-size(^size - 1), last>> = encrypted_data
         prefix <> <<Bitwise.bxor(last, 1)>>
       else
         encrypted_data
@@ -236,7 +255,7 @@ defmodule ApplePayWeb.TestFixtures do
     case Keyword.get(opts, :tamper) do
       :signature ->
         signature = Base.decode64!(token["signature"])
-        <<prefix::binary-size(byte_size(signature) - 1), last>> = signature
+        <<prefix::binary-size(byte_size(^signature) - 1), last>> = signature
         put_in(token, ["signature"], Base.encode64(prefix <> <<Bitwise.bxor(last, 1)>>))
 
       :encrypted_data ->
@@ -332,24 +351,23 @@ defmodule ApplePayWeb.TestFixtures do
   defp set_rsa_sha256_algorithm(signature) do
     rsa_sha256_oid = {1, 2, 840, 113_549, 1, 1, 11}
 
-    {:ContentInfo, content_type,
-     {:SignedData, signed_data_version, digest_algorithms, content_info, certificates, crls,
-      {:siSet,
-       [
-         {:SignerInfo, signer_version, signer_identifier, digest_algorithm, authenticated_attrs,
-          _signature_algorithm, signature_bytes, unauthenticated_attrs}
-       ]}}} = :public_key.der_decode(:ContentInfo, signature)
+    {:ContentInfo, content_type, signed_data} = :public_key.der_decode(:ContentInfo, signature)
+    params = {:asn1_OPENTYPE, <<5, 0>>}
 
-    signer =
-      {:SignerInfo, signer_version, signer_identifier, digest_algorithm, authenticated_attrs,
-       {:DigestEncryptionAlgorithmIdentifier, rsa_sha256_oid, {:asn1_OPENTYPE, <<5, 0>>}},
-       signature_bytes, unauthenticated_attrs}
+    signers =
+      case elem(signed_data, 6) do
+        {:siSet, [signer]} ->
+          algorithm = {:DigestEncryptionAlgorithmIdentifier, rsa_sha256_oid, params}
+          {:siSet, [put_elem(signer, 5, algorithm)]}
+
+        [signer] ->
+          algorithm = {:SignatureAlgorithmIdentifier, rsa_sha256_oid, params}
+          [put_elem(signer, 5, algorithm)]
+      end
 
     :public_key.der_encode(
       :ContentInfo,
-      {:ContentInfo, content_type,
-       {:SignedData, signed_data_version, digest_algorithms, content_info, certificates, crls,
-        {:siSet, [signer]}}}
+      {:ContentInfo, content_type, put_elem(signed_data, 6, signers)}
     )
   end
 
