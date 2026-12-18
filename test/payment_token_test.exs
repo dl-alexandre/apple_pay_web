@@ -149,6 +149,36 @@ defmodule ApplePayWeb.PaymentTokenTest do
              )
   end
 
+  test "binds the original bytes behind the web request's Base64 applicationData", %{
+    fixtures: fixtures
+  } do
+    web_value = "b3JkZXItNDI="
+    order_reference = Base.decode64!(web_value)
+    trust = ApplePayWeb.TestFixtures.trust_options(fixtures)
+
+    token =
+      ApplePayWeb.TestFixtures.token(fixtures, :ec,
+        application_data: order_reference,
+        payment_data: %{"currencyCode" => "840", "transactionAmount" => 12.99}
+      )
+
+    opts = [
+      credentials: [ApplePayWeb.TestFixtures.credential(fixtures, :ec)],
+      expected_application_data: order_reference,
+      expected: %{currency_code: "840", transaction_amount: 12.99}
+    ]
+
+    assert {:ok, _} = PaymentToken.authenticate_with_trust(token, opts, trust)
+
+    for overrides <- [
+          [expected_application_data: web_value],
+          [expected: %{transaction_amount: "12.99"}]
+        ] do
+      assert {:error, %Error{code: :data_binding_mismatch}} =
+               PaymentToken.authenticate_with_trust(token, Keyword.merge(opts, overrides), trust)
+    end
+  end
+
   test "multiple merchants require the order's expected merchant", %{fixtures: fixtures} do
     token = ApplePayWeb.TestFixtures.token(fixtures, :ec)
     trust = ApplePayWeb.TestFixtures.trust_options(fixtures)

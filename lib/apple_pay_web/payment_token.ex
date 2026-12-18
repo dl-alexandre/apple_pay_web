@@ -532,9 +532,6 @@ defmodule ApplePayWeb.PaymentToken do
   defp matches_field?({:transaction_amount, expected}, %{"transactionAmount" => actual})
        when is_number(expected) and is_number(actual), do: expected == actual
 
-  defp matches_field?({:transaction_amount, expected}, %{"transactionAmount" => expected})
-       when is_binary(expected), do: expected != ""
-
   defp matches_field?(_, _), do: false
 
   defp valid_merchant_identifier?(value) do

@@ -94,11 +94,16 @@ credentials = [
 Use the order reference from your server for `expected_application_data`. Pass the
 original bytes here and their Base64 representation to the browser's
 [`applicationData` field](https://developer.apple.com/documentation/applepayontheweb/applepaypaymentrequest/applicationdata).
-The package compares the SHA-256 digest of those bytes with the signed header.
+For example, if your server stores `"order-42"`, set the browser field to
+`"b3JkZXItNDI="` and pass `"order-42"` to this library. It hashes those bytes
+exactly once and compares the result with the signed header. This byte contract
+is covered by synthetic tests and still requires confirmation with an Apple-issued
+web token before production use.
 
 Supply `expected` as a nonempty map with the atom keys shown above. A configuration
 with multiple merchant IDs requires an explicit `:merchant_identifier` in this
-map. Amounts can be matched as JSON numbers or exact strings. Omit a field only
+map. Supply the amount as a number in the same units as the signed JSON amount.
+A string amount fails validation. Omit a field only
 when your application verifies it separately before processing the payment.
 Unknown or duplicate top-level options and unrecognized expectations fail validation.
 
