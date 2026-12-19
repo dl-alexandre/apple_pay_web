@@ -366,16 +366,20 @@ defmodule ApplePayWeb.CMS do
           output_path
         ]
 
-        case System.cmd(openssl, args, stderr_to_stdout: true) do
-          {_output, 0} -> :ok
-          _ -> {:error, :signature_invalid}
-        end
+        run_cms_verify(openssl, args)
       end)
     else
       _ -> {:error, :openssl_unavailable}
     end
   rescue
     _ -> {:error, :openssl_unavailable}
+  end
+
+  defp run_cms_verify(openssl, args) do
+    case System.cmd(openssl, args, stderr_to_stdout: true) do
+      {_output, 0} -> :ok
+      _ -> {:error, :signature_invalid}
+    end
   end
 
   defp openssl_binary do
